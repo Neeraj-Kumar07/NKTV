@@ -1,0 +1,701 @@
+package com.nk.nktv.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+
+// A corrupt settings file (power cut mid-write on a TV box) resets to defaults instead of crashing every launch.
+val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "settings",
+    produceMigrations = { listOf(SetupMode.Migration, PaletteMigration) },
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler { androidx.datastore.preferences.core.emptyPreferences() }
+)
+
+/**
+ * Process singleton: `SettingsManager(context)` (below) returns the shared instance, so every screen
+ * reads through one flow graph and one decrypted-auth cache.
+ */
+fun SettingsManager(context: Context): SettingsManager = SettingsManager.get(context)
+
+class SettingsManager private constructor(private val context: Context, @Suppress("UNUSED_PARAMETER") marker: Unit) {
+    companion object {
+        @Volatile private var instance: SettingsManager? = null
+
+        /** The shared instance (built on first use, from the application context). */
+        fun get(context: Context): SettingsManager =
+            instance ?: synchronized(this) {
+                instance ?: SettingsManager(context.applicationContext, Unit).also { instance = it }
+            }
+
+        private val DEFAULT_LANGUAGE = stringPreferencesKey("default_language")
+        private val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
+        private val HARDWARE_DECODER = booleanPreferencesKey("hardware_decoder")
+        private val TUNNELING = booleanPreferencesKey("tunneling_enabled")
+        // Video integration (docs/INTEGRATION_VIDEO.md): "off" | "seamless" | "always"; "auto" | "on" | "off"; stats overlay.
+        private val FRAME_RATE_MATCH = stringPreferencesKey("frame_rate_match")
+        private val TUNNELING_MODE = stringPreferencesKey("tunneling_mode")
+        private val STATS_OVERLAY = booleanPreferencesKey("stats_overlay")
+        private val PLAYBACK_BUFFER_SEC = intPreferencesKey("playback_buffer_sec")
+        private val VOICE_BOOST = intPreferencesKey("voice_boost")          // 0=off,1=low,2=medium,3=high,4=max
+        private val AUDIO_NORMALIZE = booleanPreferencesKey("audio_normalize")
+        private val LAST_SELECTED_CATEGORY = stringPreferencesKey("last_selected_category")
+        private val LAST_UPDATE_CHECK = stringPreferencesKey("last_update_check_timestamp")
+        private val PLAYER_RESIZE_MODE = intPreferencesKey("player_resize_mode")
+        
+        // Collapse per-language duplicate channels (e.g. "Star Sports 1 Hindi/Tamil/Telugu") into one.
+        // _v2: switch grouping back on once for everyone (it was easy to turn off by a stray tap).
+        private val GROUP_LANGUAGE_VARIANTS = booleanPreferencesKey("group_language_variants_v2")
+        // Settings → "Hide channels not in my plan", and the ids Jio answered "not in your plan" (3012) for.
+        private val HIDE_NOT_IN_PLAN = booleanPreferencesKey("hide_not_in_plan")
+        private val NOT_IN_PLAN_IDS = stringPreferencesKey("not_in_plan_ids")
+
+        private val EPG_MODE = booleanPreferencesKey("epg_mode")
+        // Live TV page: false = list (default), true = grid.
+        private val CHANNEL_GRID = booleanPreferencesKey("channel_grid_view")
+        // TV player channel browser: "panel" (two-pane, default) or "strip" (the old tile strip).
+        private val PLAYER_BROWSER_STYLE = stringPreferencesKey("player_browser_style")
+        private val EPG_URL = stringPreferencesKey("epg_url")
+        // Beta-35 test builds' single own-playlist link; moved into PLAYLISTS on first read.
+        private val CUSTOM_PLAYLIST_URL = stringPreferencesKey("custom_playlist_url")
+        // The user's own playlists (JSON list of Playlist). In the backup without passwords.
+        private val PLAYLISTS = stringPreferencesKey("playlists")
+        // JioTV as a source: off for people who skipped setup to use only their own playlists.
+        private val JIO_ENABLED = booleanPreferencesKey("jio_enabled")
+        private val FAVORITE_CHANNELS = stringPreferencesKey("favorite_channels")
+        // When the favourites list last changed (wall clock ms). LAN sync: the newer list wins.
+        private val FAVORITES_UPDATED_AT = longPreferencesKey("favorites_updated_at")
+        
+        private val AUTH_SSO_TOKEN = stringPreferencesKey("auth_sso_token")
+        private val AUTH_AUTH_TOKEN = stringPreferencesKey("auth_auth_token")
+        private val AUTH_REFRESH_TOKEN = stringPreferencesKey("auth_refresh_token")
+        // Phone-mode sign-in number: lets JioApiClient rebuild a session Jio has ended without a new OTP.
+        private val AUTH_MOBILE = stringPreferencesKey("auth_mobile")
+        private val AUTH_CRMID = stringPreferencesKey("auth_crmid")
+        private val AUTH_UNIQUE_ID = stringPreferencesKey("auth_unique_id")
+        private val AUTH_DEVICE_ID = stringPreferencesKey("auth_device_id")
+        private val AUTH_USER_ID = stringPreferencesKey("auth_user_id")
+
+        private val AUTOPLAY_LAST_CHANNEL = booleanPreferencesKey("autoplay_last_channel")
+        private val UP_IS_NEXT_CHANNEL = booleanPreferencesKey("up_is_next_channel")
+        private val OPEN_ON_START = stringPreferencesKey("open_on_start")
+        private val IGNORED_UPDATE = stringPreferencesKey("ignored_update_version")
+        private val CATEGORY_ORDER = stringPreferencesKey("category_order")
+        private val CATEGORY_HIDDEN = stringPreferencesKey("category_hidden")
+        private val HIDDEN_CHANNEL_LANGUAGES = stringPreferencesKey("hidden_channel_languages")
+        private val LAST_CHANNEL_ID = stringPreferencesKey("last_channel_id")
+        private val LAST_CHANNEL_GROUP = stringPreferencesKey("last_channel_group")
+
+        // Onboarding / account source. setupMode: null = not chosen yet, "phone" = OTP login,
+        // "server" = pull credentials from a self-hosted server, "code" = access code (see SetupMode).
+        private val SETUP_MODE = stringPreferencesKey("setup_mode")
+        private val SERVER_URL = stringPreferencesKey("server_url")
+        private val SERVER_TOKEN = stringPreferencesKey("server_token")
+
+        // v2 appearance: "system" | "dark" | "light". Absent = system on phone/tablet, dark on TV.
+        /** Every key whose value is encrypted at rest. */
+        private val SECRET_KEYS: List<Preferences.Key<String>> by lazy {
+            listOf(AUTH_SSO_TOKEN, AUTH_AUTH_TOKEN, AUTH_REFRESH_TOKEN, AUTH_MOBILE, AUTH_CRMID, AUTH_UNIQUE_ID,
+                AUTH_DEVICE_ID, AUTH_USER_ID, SERVER_TOKEN, PLAYLISTS)
+        }
+        private val THEME_MODE = stringPreferencesKey("theme_mode")
+        // v2 accent colour key (see theme/Rcx.kt ACCENTS); absent = amber.
+        private val ACCENT = stringPreferencesKey("accent")
+        // Recently watched channel ids, newest first (comma-joined, capped).
+        private val RECENT_CHANNELS = stringPreferencesKey("recent_channels")
+        private const val RECENT_MAX = 12
+        // Settings → Mode: "simple" | "advanced"; absent = advanced.
+        private val UI_MODE = stringPreferencesKey("ui_mode")
+        const val UI_SIMPLE = "simple"
+        const val UI_ADVANCED = "advanced"
+        // Simple mode's own list/grid choice (Settings → Channel view); absent = grid.
+        private val SIMPLE_GRID = booleanPreferencesKey("simple_channel_grid")
+    }
+
+    val uiModeFlow: Flow<String?> = context.dataStore.data.map { it[UI_MODE] }.distinctUntilChanged()
+
+    val simpleGridFlow: Flow<Boolean> = context.dataStore.data.map { it[SIMPLE_GRID] ?: true }.distinctUntilChanged()
+
+    suspend fun setSimpleGrid(grid: Boolean) {
+        context.dataStore.edit { it[SIMPLE_GRID] = grid }
+    }
+
+    suspend fun setUiMode(mode: String) {
+        context.dataStore.edit { it[UI_MODE] = mode }
+    }
+
+    val recentChannelsFlow: Flow<List<String>> = context.dataStore.data.map { p ->
+        p[RECENT_CHANNELS]?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+    }.distinctUntilChanged()
+
+    val accentFlow: Flow<String?> = context.dataStore.data.map { it[ACCENT] }.distinctUntilChanged()
+
+    suspend fun setAccent(key: String) {
+        context.dataStore.edit { it[ACCENT] = key }
+    }
+
+    val themeModeFlow: Flow<String?> = context.dataStore.data.map { it[THEME_MODE] }.distinctUntilChanged()
+
+    suspend fun setThemeMode(mode: String) {
+        context.dataStore.edit { it[THEME_MODE] = mode }
+    }
+
+    val setupModeFlow: Flow<String?> = context.dataStore.data.map { SetupMode.normalize(it[SETUP_MODE]) }.distinctUntilChanged()
+    val serverUrlFlow: Flow<String> = context.dataStore.data.map { it[SERVER_URL] ?: "" }.distinctUntilChanged()
+    val serverTokenFlow: Flow<String> = context.dataStore.data.map { it.secret(SERVER_TOKEN) ?: "" }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.IO)
+
+    suspend fun setSetupMode(mode: String?) {
+        context.dataStore.edit { prefs ->
+            if (mode == null) prefs.remove(SETUP_MODE) else prefs[SETUP_MODE] = SetupMode.normalize(mode)!!
+        }
+    }
+
+    suspend fun setServerConfig(url: String, token: String) {
+        context.dataStore.edit { prefs ->
+            prefs[SERVER_URL] = url
+            prefs.putSecret(SERVER_TOKEN, token)
+        }
+    }
+
+    val defaultLanguageFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[DEFAULT_LANGUAGE] ?: "hi"
+    }.distinctUntilChanged()
+
+    val defaultQualityFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[DEFAULT_QUALITY] ?: "auto"
+    }.distinctUntilChanged()
+
+    val hardwareDecoderFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[HARDWARE_DECODER] ?: true
+    }.distinctUntilChanged()
+
+    // Off by default: tunneling causes random black screens on many Amlogic/MediaTek TVs.
+    val tunnelingFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[TUNNELING] ?: false
+    }.distinctUntilChanged()
+
+    /** Display refresh-rate matching: "off", "seamless" or "always" (default). */
+    val frameRateMatchFlow: Flow<String> = context.dataStore.data.map { it[FRAME_RATE_MATCH] ?: "always" }.distinctUntilChanged()
+    suspend fun setFrameRateMatch(mode: String) { context.dataStore.edit { it[FRAME_RATE_MATCH] = mode } }
+
+    /** "auto" (default), "on" or "off". An old boolean "on" maps to "on". */
+    val tunnelingModeFlow: Flow<String> = context.dataStore.data.map {
+        it[TUNNELING_MODE] ?: if (it[TUNNELING] == true) "on" else "auto"
+    }.distinctUntilChanged()
+    suspend fun setTunnelingMode(mode: String) { context.dataStore.edit { it[TUNNELING_MODE] = mode } }
+
+    /** "Stats for nerds" overlay on the player. */
+    val statsOverlayFlow: Flow<Boolean> = context.dataStore.data.map { it[STATS_OVERLAY] ?: false }.distinctUntilChanged()
+    suspend fun setStatsOverlay(on: Boolean) { context.dataStore.edit { it[STATS_OVERLAY] = on } }
+
+    // Max playback buffer in seconds. Higher = smoother (rides out network/CDN jitter) at the cost of
+    // more RAM and slightly higher channel-zap time. Default 60s.
+    val playbackBufferSecFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+        preferences[PLAYBACK_BUFFER_SEC] ?: 60
+    }.distinctUntilChanged()
+
+    // Audio enhancement (applied via AudioEffects on the player session). Defaults to 2 (Medium) so
+    // dialogue is clearer out of the box; users who explicitly set a level (incl. 0/Off) keep theirs.
+    val voiceBoostFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+        preferences[VOICE_BOOST] ?: 2
+    }.distinctUntilChanged()
+    val audioNormalizeFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[AUDIO_NORMALIZE] ?: false
+    }.distinctUntilChanged()
+
+    val lastSelectedCategoryFlow: Flow<String?> = context.dataStore.data.map { preferences ->
+        preferences[LAST_SELECTED_CATEGORY]
+    }.distinctUntilChanged()
+
+    val lastUpdateCheckFlow: Flow<Long> = context.dataStore.data.map { preferences ->
+        preferences[LAST_UPDATE_CHECK]?.toLongOrNull() ?: 0L
+    }.distinctUntilChanged()
+
+    val playerResizeModeFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+        preferences[PLAYER_RESIZE_MODE] ?: 0 // Default: RESIZE_MODE_FIT
+    }.distinctUntilChanged()
+
+    // On by default: most users want one tile per channel and pick language in the player.
+    val groupLanguageVariantsFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[GROUP_LANGUAGE_VARIANTS] ?: true
+    }.distinctUntilChanged()
+
+    val epgModeFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[EPG_MODE] ?: false
+    }.distinctUntilChanged()
+
+    val channelGridFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[CHANNEL_GRID] ?: false
+    }.distinctUntilChanged()
+
+    val playerBrowserPanelFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PLAYER_BROWSER_STYLE] != "strip"
+    }.distinctUntilChanged()
+
+    suspend fun setPlayerBrowserPanel(panel: Boolean) {
+        context.dataStore.edit { preferences -> preferences[PLAYER_BROWSER_STYLE] = if (panel) "panel" else "strip" }
+    }
+
+    val epgUrlFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[EPG_URL] ?: "https://avkb.short.gy/epg.xml.gz"
+    }.distinctUntilChanged()
+
+    val playlistsFlow: Flow<List<Playlist>> = context.dataStore.data.map { p ->
+        Playlist.listFromJson(p.secret(PLAYLISTS)).ifEmpty {
+            // Shown until the next write; [setPlaylists] then stores it for good.
+            p[CUSTOM_PLAYLIST_URL]?.takeIf { it.isNotBlank() }?.let { listOf(Playlist(id = "p1", name = "My playlist", url = it).normalized()) }.orEmpty()
+        }
+    }.distinctUntilChanged()
+
+    suspend fun setPlaylists(list: List<Playlist>) {
+        context.dataStore.edit {
+            it.putSecret(PLAYLISTS, Playlist.listToJson(list.map(Playlist::normalized)).toString())
+            it.remove(CUSTOM_PLAYLIST_URL)
+        }
+    }
+
+    /**
+     * Removes [p] and, in the same write, its channels from favourites, recents and the last channel:
+     * its number block goes to the next playlist added, so its old ids would otherwise point there.
+     */
+    suspend fun removePlaylist(p: Playlist) {
+        context.dataStore.edit { s ->
+            val rest = Playlist.listFromJson(s.secret(PLAYLISTS)).ifEmpty {
+                s[CUSTOM_PLAYLIST_URL]?.takeIf { it.isNotBlank() }?.let { listOf(Playlist(id = "p1", name = "My playlist", url = it).normalized()) }.orEmpty()
+            }.filterNot { it.id == p.id }
+            s.putSecret(PLAYLISTS, Playlist.listToJson(rest).toString())
+            s.remove(CUSTOM_PLAYLIST_URL)
+            val favs = parseFavorites(s[FAVORITE_CHANNELS])
+            val keptFavs = withoutPlaylist(favs, p)
+            if (keptFavs.size != favs.size) {
+                s[FAVORITE_CHANNELS] = keptFavs.joinToString(",")
+                s[FAVORITES_UPDATED_AT] = System.currentTimeMillis()
+            }
+            s[RECENT_CHANNELS]?.let { r -> s[RECENT_CHANNELS] = withoutPlaylist(r.split(',').filter { it.isNotBlank() }, p).joinToString(",") }
+            if (s[LAST_CHANNEL_ID]?.let(p::ownsChannelId) == true) s.remove(LAST_CHANNEL_ID)
+        }
+    }
+
+    /** Null until loaded (the sign-in gate waits for it); true unless the user turned JioTV off. */
+    val jioEnabledFlow: Flow<Boolean> = context.dataStore.data.map { it[JIO_ENABLED] ?: true }.distinctUntilChanged()
+
+    suspend fun setJioEnabled(on: Boolean) {
+        context.dataStore.edit { it[JIO_ENABLED] = on }
+    }
+
+    val autoplayLastChannelFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[AUTOPLAY_LAST_CHANNEL] ?: false
+    }.distinctUntilChanged()
+
+    /** In the player, Up goes to the next channel number (1 → 2 → 3), like CH+ (issue #5). */
+    val upIsNextChannelFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[UP_IS_NEXT_CHANNEL] ?: true
+    }.distinctUntilChanged()
+
+    /** Settings → Categories: order and hidden ones, stored as newline-separated keys. */
+    val categoryPrefsFlow: Flow<CategoryPrefs> = context.dataStore.data.map { p ->
+        CategoryPrefs(
+            order = p[CATEGORY_ORDER]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty(),
+            hidden = p[CATEGORY_HIDDEN]?.split('\n')?.filter { it.isNotEmpty() }?.toSet().orEmpty(),
+        )
+    }.distinctUntilChanged()
+
+    suspend fun setCategoryPrefs(prefs: CategoryPrefs) {
+        context.dataStore.edit {
+            it[CATEGORY_ORDER] = prefs.order.joinToString("\n")
+            it[CATEGORY_HIDDEN] = prefs.hidden.joinToString("\n")
+        }
+    }
+
+    /** The update version the user chose to ignore: no automatic popup for it (Settings still offers it). */
+    val ignoredUpdateFlow: Flow<String?> = context.dataStore.data.map { it[IGNORED_UPDATE] }
+
+    suspend fun setIgnoredUpdate(version: String) {
+        context.dataStore.edit { it[IGNORED_UPDATE] = version }
+    }
+
+    /** Open RCX-TV when the TV turns on: AutoStart.OFF / BOOT / WAKE. */
+    val openOnStartFlow: Flow<String> = context.dataStore.data.map { it[OPEN_ON_START] ?: com.nk.nktv.AutoStart.OFF }
+
+    suspend fun setOpenOnStart(mode: String) {
+        context.dataStore.edit { it[OPEN_ON_START] = mode }
+    }
+
+    suspend fun setUpIsNextChannel(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[UP_IS_NEXT_CHANNEL] = enabled
+        }
+    }
+
+    val lastChannelIdFlow: Flow<String?> = context.dataStore.data.map { preferences ->
+        preferences[LAST_CHANNEL_ID]
+    }.distinctUntilChanged()
+
+    val lastChannelGroupFlow: Flow<String?> = context.dataStore.data.map { preferences ->
+        preferences[LAST_CHANNEL_GROUP]
+    }.distinctUntilChanged()
+
+    /** Languages hidden by the user in Settings → Channels → Channel Languages. */
+    val hiddenLanguagesFlow: Flow<Set<String>> = context.dataStore.data.map { preferences ->
+        preferences[HIDDEN_CHANNEL_LANGUAGES]?.split('\n')?.filter { it.isNotBlank() }?.toSet().orEmpty()
+    }.distinctUntilChanged()
+
+    suspend fun setHiddenLanguages(languages: Set<String>) {
+        context.dataStore.edit { preferences ->
+            preferences[HIDDEN_CHANNEL_LANGUAGES] = languages.joinToString("\n")
+        }
+    }
+
+    /**
+     * Favorites in the user's chosen order. The same comma-joined key has always been written in
+     * insertion order, so existing installs keep their favorites (oldest first) with no migration.
+     */
+    val favoriteOrderFlow: Flow<List<String>> = context.dataStore.data.map { preferences ->
+        parseFavorites(preferences[FAVORITE_CHANNELS])
+    }
+
+    val favoriteChannelsFlow: Flow<Set<String>> = favoriteOrderFlow.map { it.toSet() }
+
+    /** Favourites plus when they last changed, for LAN sync. */
+    val favoritesSnapshotFlow: Flow<com.nk.nktv.sync.FavoritesSnapshot> = context.dataStore.data.map { p ->
+        com.nk.nktv.sync.FavoritesSnapshot(parseFavorites(p[FAVORITE_CHANNELS]), p[FAVORITES_UPDATED_AT] ?: 0L)
+    }
+
+    /**
+     * Applies favourites that came from another device, keeping their timestamp, but only when they are
+     * newer than ours (checked inside the same transaction). Returns true when they were applied.
+     */
+    suspend fun applySyncedFavorites(ids: List<String>, updatedAt: Long): Boolean {
+        var applied = false
+        context.dataStore.edit { p ->
+            if (updatedAt > (p[FAVORITES_UPDATED_AT] ?: 0L)) {
+                p[FAVORITE_CHANNELS] = ids.filter { it.isNotBlank() }.distinct().joinToString(",")
+                p[FAVORITES_UPDATED_AT] = updatedAt
+                applied = true
+            }
+        }
+        return applied
+    }
+
+    private fun stampFavorites(p: androidx.datastore.preferences.core.MutablePreferences) {
+        p[FAVORITES_UPDATED_AT] = com.nk.nktv.sync.FavoritesSync.nextStamp(p[FAVORITES_UPDATED_AT] ?: 0L, System.currentTimeMillis())
+    }
+
+    /** The seven sealed (still encrypted) auth values; equal ciphertext means equal auth, so no decrypt is needed. */
+    private data class RawAuth(val v: List<String?>)
+
+    private val authCacheLock = Any()
+    private var cachedRawAuth: RawAuth? = null
+    private var cachedAuth: JioApiClient.AuthData? = null
+
+    private fun rawAuth(p: Preferences) = RawAuth(listOf(
+        p[AUTH_SSO_TOKEN], p[AUTH_AUTH_TOKEN], p[AUTH_CRMID], p[AUTH_UNIQUE_ID],
+        p[AUTH_DEVICE_ID], p[AUTH_USER_ID], p[AUTH_REFRESH_TOKEN]
+    ))
+
+    /** Decrypts (Keystore IPC, so never call on Main) only when the stored ciphertext changed; saves and clears change it. */
+    private fun decryptAuthCached(raw: RawAuth, p: Preferences): JioApiClient.AuthData? {
+        synchronized(authCacheLock) { if (raw == cachedRawAuth) return cachedAuth }
+        val sso = p.secret(AUTH_SSO_TOKEN)
+        val auth = if (sso.isNullOrEmpty()) null else JioApiClient.AuthData(
+            ssoToken = sso,
+            authToken = p.secret(AUTH_AUTH_TOKEN) ?: "",
+            crmid = p.secret(AUTH_CRMID) ?: "",
+            uniqueId = p.secret(AUTH_UNIQUE_ID) ?: "",
+            deviceId = p.secret(AUTH_DEVICE_ID) ?: "",
+            userId = p.secret(AUTH_USER_ID) ?: "",
+            refreshToken = p.secret(AUTH_REFRESH_TOKEN) ?: ""
+        )
+        synchronized(authCacheLock) { cachedRawAuth = raw; cachedAuth = auth }
+        return auth
+    }
+
+    val authDataFlow: Flow<JioApiClient.AuthData?> = context.dataStore.data
+        .map { rawAuth(it) to it }
+        .distinctUntilChanged { a, b -> a.first == b.first }
+        .map { (raw, p) -> decryptAuthCached(raw, p) }
+        .flowOn(kotlinx.coroutines.Dispatchers.IO)
+
+    /** One-shot auth read for the zap path: IO dispatcher, memory-cached after the first decrypt. */
+    suspend fun currentAuth(): JioApiClient.AuthData? = authDataFlow.first()
+
+    suspend fun setDefaultLanguage(language: String) {
+        context.dataStore.edit { preferences ->
+            preferences[DEFAULT_LANGUAGE] = language
+        }
+    }
+
+    suspend fun setDefaultQuality(quality: String) {
+        context.dataStore.edit { preferences ->
+            preferences[DEFAULT_QUALITY] = quality
+        }
+    }
+
+    suspend fun setHardwareDecoder(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[HARDWARE_DECODER] = enabled
+        }
+    }
+
+    suspend fun setTunneling(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[TUNNELING] = enabled
+        }
+    }
+
+    suspend fun setPlaybackBufferSec(seconds: Int) {
+        context.dataStore.edit { preferences ->
+            preferences[PLAYBACK_BUFFER_SEC] = seconds
+        }
+    }
+
+    suspend fun setVoiceBoost(level: Int) {
+        context.dataStore.edit { preferences -> preferences[VOICE_BOOST] = level }
+    }
+
+    suspend fun setAudioNormalize(enabled: Boolean) {
+        context.dataStore.edit { preferences -> preferences[AUDIO_NORMALIZE] = enabled }
+    }
+
+    suspend fun setLastSelectedCategory(category: String) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_SELECTED_CATEGORY] = category
+        }
+    }
+
+    suspend fun setLastUpdateCheck(timestamp: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_UPDATE_CHECK] = timestamp.toString()
+        }
+    }
+
+    suspend fun setPlayerResizeMode(mode: Int) {
+        context.dataStore.edit { preferences ->
+            preferences[PLAYER_RESIZE_MODE] = mode
+        }
+    }
+
+    suspend fun setGroupLanguageVariants(enabled: Boolean) {
+        context.dataStore.edit { preferences -> preferences[GROUP_LANGUAGE_VARIANTS] = enabled }
+    }
+
+    val hideNotInPlanFlow: Flow<Boolean> = context.dataStore.data.map { it[HIDE_NOT_IN_PLAN] ?: false }.distinctUntilChanged()
+
+    /** Turning it off also forgets the learned ids, so channels a plan upgrade added come back. */
+    suspend fun setHideNotInPlan(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[HIDE_NOT_IN_PLAN] = enabled
+            if (!enabled) preferences.remove(NOT_IN_PLAN_IDS)
+        }
+    }
+
+    val notInPlanIdsFlow: Flow<Set<String>> = context.dataStore.data.map { preferences ->
+        preferences[NOT_IN_PLAN_IDS]?.split('\n')?.filter { it.isNotBlank() }?.toSet().orEmpty()
+    }.distinctUntilChanged()
+
+    suspend fun addNotInPlanChannel(id: String) {
+        context.dataStore.edit { preferences ->
+            val ids = preferences[NOT_IN_PLAN_IDS]?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
+            if (id !in ids) preferences[NOT_IN_PLAN_IDS] = (ids + id).joinToString("\n")
+        }
+    }
+
+    suspend fun setEpgMode(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[EPG_MODE] = enabled
+        }
+    }
+
+    suspend fun setChannelGrid(grid: Boolean) {
+        context.dataStore.edit { preferences -> preferences[CHANNEL_GRID] = grid }
+    }
+
+    suspend fun setEpgUrl(url: String) {
+        context.dataStore.edit { preferences ->
+            preferences[EPG_URL] = url
+        }
+    }
+
+    suspend fun setAutoplayLastChannel(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[AUTOPLAY_LAST_CHANNEL] = enabled
+        }
+    }
+
+    suspend fun setLastChannelId(id: String) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_CHANNEL_ID] = id
+            // Same write also maintains "Recently watched" (move to front, de-duplicated, capped).
+            val old = preferences[RECENT_CHANNELS]?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+            preferences[RECENT_CHANNELS] = (listOf(id) + old.filter { it != id }).take(RECENT_MAX).joinToString(",")
+        }
+    }
+
+    suspend fun setLastChannelGroup(group: String?) {
+        context.dataStore.edit { preferences ->
+            if (group != null) {
+                preferences[LAST_CHANNEL_GROUP] = group
+            } else {
+                preferences.remove(LAST_CHANNEL_GROUP)
+            }
+        }
+    }
+
+    /** Adds the channel to the END of the favorites order, or removes it. */
+    suspend fun toggleFavoriteChannel(channelId: String) {
+        context.dataStore.edit { preferences ->
+            val list = parseFavorites(preferences[FAVORITE_CHANNELS]).toMutableList()
+            if (!list.remove(channelId)) list.add(channelId)
+            preferences[FAVORITE_CHANNELS] = list.joinToString(",")
+            stampFavorites(preferences)
+        }
+    }
+
+    /** Replaces the whole favorites order (used by the reorder / sort-by-category actions). */
+    suspend fun setFavoriteOrder(ids: List<String>) {
+        context.dataStore.edit { preferences ->
+            val joined = ids.filter { it.isNotBlank() }.distinct().joinToString(",")
+            if (joined != preferences[FAVORITE_CHANNELS].orEmpty()) {
+                preferences[FAVORITE_CHANNELS] = joined
+                stampFavorites(preferences)
+            }
+        }
+    }
+
+    // ── Encrypted values (see SecretBox) ──
+    private fun Preferences.secret(key: Preferences.Key<String>): String? = SecretBox.open(this[key])
+
+    /** Stores [value] encrypted; if the key store fails the value is dropped, never written as plaintext. */
+    private fun androidx.datastore.preferences.core.MutablePreferences.putSecret(key: Preferences.Key<String>, value: String) {
+        val sealed = SecretBox.seal(value)
+        if (sealed == null) remove(key) else this[key] = sealed
+    }
+
+    /**
+     * Re-encrypts values still stored as plaintext by an older version, and drops encrypted values that can
+     * no longer be opened (key lost after a restore/factory reset): the user just signs in again.
+     * Safe to call repeatedly; call it off the main thread.
+     */
+    suspend fun migrateSecrets(): Int {
+        var changed = 0
+        runCatching {
+            context.dataStore.edit { p ->
+                for (key in SECRET_KEYS) {
+                    val raw = p[key] ?: continue
+                    if (raw.isEmpty()) continue
+                    if (SecretBox.isEncrypted(raw)) {
+                        if (SecretBox.open(raw) == null) { p.remove(key); changed++ }
+                    } else {
+                        val sealed = SecretBox.seal(raw)
+                        if (sealed == null) p.remove(key) else p[key] = sealed
+                        changed++
+                    }
+                }
+            }
+        }
+        return changed
+    }
+
+    private fun parseFavorites(serialized: String?): List<String> =
+        if (serialized.isNullOrEmpty()) emptyList()
+        else serialized.split(",").filter { it.isNotBlank() }.distinct()
+
+    suspend fun saveAuthData(authData: JioApiClient.AuthData) {
+        context.dataStore.edit { preferences ->
+            preferences.putSecret(AUTH_SSO_TOKEN, authData.ssoToken)
+            preferences.putSecret(AUTH_AUTH_TOKEN, authData.authToken)
+            preferences.putSecret(AUTH_REFRESH_TOKEN, authData.refreshToken)
+            preferences.putSecret(AUTH_CRMID, authData.crmid)
+            preferences.putSecret(AUTH_UNIQUE_ID, authData.uniqueId)
+            preferences.putSecret(AUTH_DEVICE_ID, authData.deviceId)
+            preferences.putSecret(AUTH_USER_ID, authData.userId)
+        }
+    }
+
+    val authMobileFlow: Flow<String> = context.dataStore.data.map { it.secret(AUTH_MOBILE) ?: "" }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.IO)
+
+    suspend fun setAuthMobile(mobile: String) {
+        context.dataStore.edit { it.putSecret(AUTH_MOBILE, mobile) }
+    }
+
+    suspend fun clearAuthData() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(AUTH_MOBILE)
+            preferences.remove(AUTH_SSO_TOKEN)
+            preferences.remove(AUTH_AUTH_TOKEN)
+            preferences.remove(AUTH_REFRESH_TOKEN)
+            preferences.remove(AUTH_CRMID)
+            preferences.remove(AUTH_UNIQUE_ID)
+            preferences.remove(AUTH_DEVICE_ID)
+            preferences.remove(AUTH_USER_ID)
+        }
+    }
+
+    // ── Remote buttons (INTERACTION.md §6) ──
+    private val remoteKeysKey = stringPreferencesKey("remote_keys")
+
+    /** The custom remote-button map; absent (or unreadable) = the Standard profile = today's keys. */
+    val remoteKeyMapFlow: Flow<RemoteKeyMap> = context.dataStore.data.map { p ->
+        RemoteKeyMap.fromJson(p[remoteKeysKey]) ?: RemoteKeys.Default
+    }.distinctUntilChanged()
+
+    suspend fun setRemoteKeyMap(map: RemoteKeyMap) {
+        context.dataStore.edit { it[remoteKeysKey] = map.toJson() }
+    }
+
+    /** Reset to default: the stored map is removed, so the built-in Standard profile applies. */
+    suspend fun resetRemoteKeyMap() {
+        context.dataStore.edit { it.remove(remoteKeysKey) }
+    }
+
+    // ── Settings backup ──
+    // Allow-list: a new setting is backed up only once it is added here. Never sign-in, server, pairing
+    // or plan data (the file sits in public Downloads), and not device-only choices (open on start).
+    private val backupStrings = listOf(
+        DEFAULT_LANGUAGE, DEFAULT_QUALITY, LAST_SELECTED_CATEGORY, PLAYER_BROWSER_STYLE, EPG_URL,
+        CATEGORY_ORDER, CATEGORY_HIDDEN, HIDDEN_CHANNEL_LANGUAGES, THEME_MODE, ACCENT, RECENT_CHANNELS,
+        LAST_CHANNEL_ID, LAST_CHANNEL_GROUP, remoteKeysKey, UI_MODE,
+    )
+    private val backupBooleans = listOf(
+        HARDWARE_DECODER, TUNNELING, AUDIO_NORMALIZE, GROUP_LANGUAGE_VARIANTS, HIDE_NOT_IN_PLAN, EPG_MODE,
+        CHANNEL_GRID, SIMPLE_GRID, AUTOPLAY_LAST_CHANNEL, UP_IS_NEXT_CHANNEL,
+    )
+    private val backupInts = listOf(PLAYBACK_BUFFER_SEC, VOICE_BOOST, PLAYER_RESIZE_MODE)
+
+    /** The settings the user changed (absent = default, so it isn't written), as plain JSON values. */
+    suspend fun exportSettings(): org.json.JSONObject {
+        val p = context.dataStore.data.first()
+        return org.json.JSONObject().apply {
+            backupStrings.forEach { k -> p[k]?.let { put(k.name, it) } }
+            backupBooleans.forEach { k -> p[k]?.let { put(k.name, it) } }
+            backupInts.forEach { k -> p[k]?.let { put(k.name, it) } }
+            // Without passwords: the backup file sits in Downloads in plain text.
+            Playlist.listFromJson(p.secret(PLAYLISTS)).takeIf { it.isNotEmpty() }?.let { put(PLAYLISTS.name, Playlist.listToJson(it, withPasswords = false)) }
+        }
+    }
+
+    /** Applies a backup's settings; a value of the wrong type (an edited file) is skipped. Returns how many. */
+    suspend fun importSettings(json: org.json.JSONObject): Int {
+        var n = 0
+        context.dataStore.edit { p ->
+            backupStrings.forEach { k -> (json.opt(k.name) as? String)?.let { p[k] = it; n++ } }
+            backupBooleans.forEach { k -> (json.opt(k.name) as? Boolean)?.let { p[k] = it; n++ } }
+            backupInts.forEach { k -> (json.opt(k.name) as? Int)?.let { p[k] = it; n++ } }
+            (json.opt(PLAYLISTS.name) as? org.json.JSONArray)?.let { a ->
+                val merged = mergeRestoredPlaylists(Playlist.listFromJson(p.secret(PLAYLISTS)), Playlist.listFromJson(a.toString()))
+                p.putSecret(PLAYLISTS, Playlist.listToJson(merged.map(Playlist::normalized)).toString()); n++
+            }
+        }
+        return n
+    }
+}

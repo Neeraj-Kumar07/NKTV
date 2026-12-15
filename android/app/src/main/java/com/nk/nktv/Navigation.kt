@@ -1,0 +1,492 @@
+package com.nk.nktv
+
+import com.nk.nktv.data.SetupMode
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.offset
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.ui.NavDisplay
+import androidx.compose.ui.platform.LocalContext
+import com.nk.nktv.data.SettingsManager
+import com.nk.nktv.theme.Rcx
+import com.nk.nktv.ui.login.LoginScreen
+import com.nk.nktv.ui.main.MainScreen
+import com.nk.nktv.ui.main.MainViewModel
+import com.nk.nktv.ui.main.TvShell
+import com.nk.nktv.ui.main.TvTab
+import com.nk.nktv.ui.main.shellTabs
+import com.nk.nktv.ui.settings.SettingsScreen
+import com.nk.nktv.ui.player.TvPlayerScreen
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+// Sentinel for "the persisted setup mode hasn't loaded yet" so we don't flash the chooser on launch.
+private const val SETUP_LOADING = "__loading__"
+
+@Composable
+private fun LoadingScreen() {
+    androidx.compose.foundation.layout.Box(
+        modifier = Modifier.fillMaxSize().background(com.nk.nktv.theme.Rcx.colors.bg),
+        contentAlignment = Alignment.Center
+    ) {
+        com.nk.nktv.ui.components.RcxSpinner()
+    }
+}
+
+/** A top-level screen inside the TV shell (navigation rail on the left). */
+@Composable
+private fun TopLevel(
+    tvTab: TvTab,
+    onTvTab: (TvTab) -> Unit,
+    hasFavorites: State<Boolean>,
+    content: @Composable (Modifier) -> Unit,
+) {
+    TvShell(
+        selected = tvTab,
+        tabs = shellTabs(simple = com.nk.nktv.ui.main.LocalSimpleMode.current, hasFavorites = hasFavorites.value),
+        onSelect = onTvTab,
+    ) { m -> content(m.safeDrawingPadding()) }
+}
+
+@Composable
+fun MainNavigation() {
+    val context = LocalContext.current
+    val settingsManager = androidx.compose.runtime.remember { SettingsManager.get(context) }
+    val authData by settingsManager.authDataFlow.collectAsStateWithLifecycle(initialValue = null)
+    // JioTV as a source (Settings → Playlists); off = own playlists only, no sign-in needed.
+    val jioEnabled by settingsManager.jioEnabledFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    // TV starts on Home (hero + shelves); phone and tablet start on Live TV as before.
+    val backStack = rememberNavBackStack(Home)
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val mainViewModel: MainViewModel = viewModel()
+    // Never pop the root: a double Back on a slow box (the fading-out screen still gets the key) used to
+    // empty the stack and crash with "NavDisplay backstack cannot be empty".
+    val pop: () -> Unit = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) }
+    // TV tab bar: Favourites tab only exists once there is a favourite. A State, read only inside TopLevel.
+    val favState = mainViewModel.favoriteChannels.collectAsStateWithLifecycle()
+    val hasFavorites = remember { derivedStateOf { favState.value.isNotEmpty() } }
+    val onTvTab: (TvTab) -> Unit = { tab ->
+        val sel = mainViewModel.selectedGroup.value
+        when (tab) {
+            TvTab.Favorites -> mainViewModel.setSelectedGroup(MainViewModel.GROUP_FAVORITES)
+            TvTab.Live -> if (sel == MainViewModel.GROUP_FAVORITES) mainViewModel.setSelectedGroup(MainViewModel.GROUP_ALL)
+            else -> {}
+        }
+        val key: androidx.navigation3.runtime.NavKey = when (tab) {
+            TvTab.Home -> Home
+            TvTab.Live, TvTab.Favorites -> Main
+            TvTab.Guide -> Guide
+            TvTab.Search -> Search
+            TvTab.Settings -> Settings
+        }
+        while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+        if (backStack.firstOrNull() != key) backStack.add(key)
+    }
+
+    /**
+     * THE way to start playback of a channel: [group] the list it was picked from (null = all) and
+     * [index] relative to it: favourites / all-global index inside their own list, null or any other
+     * group index `displayChannels` (see `playIndex`). TV pushes the Player screen; phone/tablet open (or retune) the player
+     * host in its expanded state — the same running player is reused if one is already up (mini).
+     */
+    fun openPlayer(index: Int, group: String?, catchup: com.nk.nktv.data.CatchupRequest? = null) {
+        // Only one Player ever lives on the back stack.
+        while (backStack.any { it is Player }) {
+            val idx = backStack.indexOfFirst { it is Player }
+            if (idx >= 0) backStack.removeAt(idx) else break
+        }
+        backStack.add(Player(channelIndex = index, group = group, catchup = catchup))
+        // TV home screen "Watch Next": the live channel just opened (zaps follow via lastChannelId below).
+        if (catchup == null) {
+            val list = if (group == MainViewModel.GROUP_FAVORITES || group == MainViewModel.GROUP_ALL_GLOBAL)
+                mainViewModel.getChannelsByGroup(group) else mainViewModel.displayChannels.value
+            list.getOrNull(index)?.let { ch -> scope.launch { com.nk.nktv.data.WatchNext.publish(context, ch) } }
+        }
+    }
+
+    val autoplayLastChannel by settingsManager.autoplayLastChannelFlow.collectAsStateWithLifecycle(initialValue = null)
+    val lastChannelId by settingsManager.lastChannelIdFlow.collectAsStateWithLifecycle(initialValue = null)
+    val lastChannelGroup by settingsManager.lastChannelGroupFlow.collectAsStateWithLifecycle(initialValue = null)
+    // Saveable: an activity recreate (app language, device type) must not autoplay over Settings.
+    val hasAutoPlayed = androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
+    // Autoplay asks for the channel load once; a load that ends empty then falls through to home.
+    val autoplayFetchRequested = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    // Use the COLLAPSED (display) list the player actually navigates, and wait for it to be populated
+    // before autoplaying — otherwise autoplay fired against the raw list (wrong index) or before the
+    // collapse ran (0 channels), which is what caused the black "0 channels / Loading…" screen on boot.
+    val allChannels by mainViewModel.displayChannels.collectAsStateWithLifecycle()
+    val isLoading by mainViewModel.isLoading.collectAsStateWithLifecycle()
+
+    androidx.compose.runtime.LaunchedEffect(autoplayLastChannel, lastChannelId, allChannels, isLoading) {
+        android.util.Log.d("Autoplay", "on=$autoplayLastChannel last=$lastChannelId list=${allChannels.size} loading=$isLoading done=${hasAutoPlayed.value}")
+        when (autoplayLastChannel) {
+            true -> {
+                // The state copy starts as null; read the stored value so a not-yet-loaded id isn't taken as "none saved" (#38).
+                val lastChannelId = lastChannelId ?: settingsManager.lastChannelIdFlow.first()
+                when {
+                    hasAutoPlayed.value -> { /* already handled */ }
+                    // No channel was ever saved (or auth was cleared) -> don't hang on the spinner,
+                    // just show the home screen.
+                    lastChannelId == null -> hasAutoPlayed.value = true
+                    // Kick off the channel load (served from cache when fresh, so this is fast).
+                    allChannels.isEmpty() && !isLoading && !autoplayFetchRequested.value -> {
+                        autoplayFetchRequested.value = true
+                        mainViewModel.fetchChannels()
+                    }
+                    allChannels.isNotEmpty() -> {
+                        hasAutoPlayed.value = true
+                        val inGroup = lastChannelId?.let { id ->
+                            lastChannelGroup?.let {
+                                com.nk.nktv.ui.main.playIndex(id, it, mainViewModel.getChannelsByGroup(it), allChannels)
+                            }
+                        }
+                        val channelIndex = allChannels.indexOfFirst { it.id == lastChannelId }
+                        // A favourite/global channel may be absent from displayChannels (e.g. language filter): still open it.
+                        val idx = inGroup ?: channelIndex.takeIf { it >= 0 }
+                        android.util.Log.i("Autoplay", "last=$lastChannelId group=$lastChannelGroup found=${idx != null} list=${allChannels.size}")
+                        if (idx != null && backStack.none { it is Player }) {
+                            // Group no longer holds the channel (e.g. unfavourited): play it from all.
+                            openPlayer(idx, if (inGroup != null) lastChannelGroup else null)
+                        }
+                    }
+                    // Load finished but produced no channels (e.g. offline first run) -> fall through
+                    // to the home screen instead of spinning forever.
+                    // The shown list is filtered off the main thread and can lag the loaded one: wait for it (#38).
+                    !isLoading && mainViewModel.allChannels.value.isEmpty() -> hasAutoPlayed.value = true
+                }
+            }
+            false -> hasAutoPlayed.value = true
+            else -> { /* null: setting not loaded yet */ }
+        }
+    }
+
+    // ── LAN sync: "Play on TV" from a paired phone opens the player on that channel. ──
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        com.nk.nktv.sync.LanSync.playRequests.collect { channelId ->
+            val index = mainViewModel.displayChannels.value.indexOfFirst { it.id == channelId }
+            if (index >= 0) {
+                // TV: replace a player already on top instead of stacking a second one.
+                if (backStack.lastOrNull() is Player) backStack.removeAt(backStack.lastIndex)
+                openPlayer(index, null)
+            }
+        }
+    }
+
+    // ── TV home screen "Watch Next" ──
+    // Each later tune (zaps inside the player too) refreshes the entry. The first value is the channel
+    // saved before this start, already published then; openPlayer covers re-opening that same channel.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        settingsManager.lastChannelIdFlow.drop(1).filterNotNull().collectLatest { id ->
+            val ch = mainViewModel.allChannels.value.firstOrNull { it.id == id }
+                ?: mainViewModel.displayChannels.value.firstOrNull { it.id == id }
+            if (ch != null) com.nk.nktv.data.WatchNext.publish(context, ch)
+        }
+    }
+    // Opening that entry launches MainActivity with WatchNext.ACTION_PLAY (cold start: the activity's
+    // intent; already running: onNewIntent). Played once signed in, channels are loaded and autoplay is done.
+    val deepLinkId = remember { mutableStateOf<String?>(null) }
+    androidx.compose.runtime.DisposableEffect(context) {
+        val activity = context as? androidx.activity.ComponentActivity
+        fun take(i: android.content.Intent?) {
+            if (i?.action != com.nk.nktv.data.WatchNext.ACTION_PLAY) return
+            deepLinkId.value = i.getStringExtra(com.nk.nktv.data.WatchNext.EXTRA_CHANNEL_ID)
+            i.action = null // consumed: an activity re-creation must not replay it
+        }
+        take(activity?.intent)
+        val listener = androidx.core.util.Consumer<android.content.Intent> { take(it) }
+        activity?.addOnNewIntentListener(listener)
+        onDispose { activity?.removeOnNewIntentListener(listener) }
+    }
+    androidx.compose.runtime.LaunchedEffect(deepLinkId.value, allChannels, hasAutoPlayed.value, authData != null, jioEnabled) {
+        val id = deepLinkId.value ?: return@LaunchedEffect
+        if ((authData == null && jioEnabled != false) || !hasAutoPlayed.value || allChannels.isEmpty()) return@LaunchedEffect
+        deepLinkId.value = null
+        // Autoplay already opened this very channel: keep it, don't retune.
+        if (id == lastChannelId && backStack.any { it is Player }) return@LaunchedEffect
+        val idx = allChannels.indexOfFirst { it.id == id }
+        if (idx >= 0) openPlayer(idx, null)
+        else {
+            // Hidden by the language filter: play it from the full list, as Search does.
+            val g = mainViewModel.getChannelsByGroup(MainViewModel.GROUP_ALL_GLOBAL).indexOfFirst { it.id == id }
+            if (g >= 0) openPlayer(g, MainViewModel.GROUP_ALL_GLOBAL)
+        }
+    }
+
+    // Signing out ends any player session (it must not reappear after the next sign-in) and removes
+    // the Watch Next entry.
+    val hadAuth = remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(authData) {
+        if (authData != null) hadAuth.value = true
+        else if (hadAuth.value) {
+            hadAuth.value = false
+            backStack.removeAll { it is Player } // TV: the old player must not come back on Back after signing in again
+            com.nk.nktv.data.WatchNext.clear(context)
+        }
+    }
+
+    // Onboarding router. When not logged in, pick the setup flow from the chosen method:
+    //  - not chosen yet (first boot) -> Setup chooser
+    //  - "phone" -> OTP LoginScreen (with a way back to the chooser)
+    //  - "server" -> ServerSetupScreen (pull shared credentials)
+    val setupMode by settingsManager.setupModeFlow.collectAsStateWithLifecycle(initialValue = SETUP_LOADING)
+    // Simple / Advanced (Settings → Mode); not chosen = Advanced.
+    val uiMode by settingsManager.uiModeFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    if (jioEnabled == null) {
+        LoadingScreen()
+    } else if (authData == null && jioEnabled == true) {
+        // Sign-in is only needed for JioTV. Skip = own playlists only (JioTV off, back on in Settings;
+        // the playlists are untouched either way).
+        when (setupMode) {
+            SETUP_LOADING -> LoadingScreen()
+            null -> com.nk.nktv.ui.setup.SetupScreen(
+                onChoosePhone = { scope.launch { settingsManager.setSetupMode(SetupMode.PHONE) } },
+                onChooseServer = { scope.launch { settingsManager.setSetupMode(SetupMode.SERVER) } },
+                onChooseCode = { scope.launch { settingsManager.setSetupMode(SetupMode.CODE) } },
+                onSkip = { scope.launch { settingsManager.setJioEnabled(false) } },
+                modifier = Modifier.safeDrawingPadding()
+            )
+            // NOTE: no safeDrawingPadding here — the setup screen paints its own full-bleed background
+            // and top-anchors its content, so the page must NOT get the IME inset (that's what pushed
+            // the whole screen up when the keyboard opened).
+            SetupMode.SERVER -> com.nk.nktv.ui.setup.ServerSetupScreen(
+                onBack = { scope.launch { settingsManager.setSetupMode(null) } }
+            )
+            SetupMode.CODE -> com.nk.nktv.ui.setup.ServerSetupScreen(
+                codeMode = true,
+                onBack = { scope.launch { settingsManager.setSetupMode(null) } }
+            )
+            else -> LoginScreen(
+                onChangeMethod = { scope.launch { settingsManager.setSetupMode(null) } },
+                modifier = Modifier.safeDrawingPadding()
+            )
+        }
+    } else if (autoplayLastChannel == null || (autoplayLastChannel == true && !hasAutoPlayed.value)) {
+        // Show blank loading screen while evaluating autoplay
+        LoadingScreen()
+    } else Box(Modifier.fillMaxSize()) {
+      val reduceMotion = com.nk.nktv.theme.LocalReduceMotion.current
+      androidx.compose.runtime.CompositionLocalProvider(
+          com.nk.nktv.ui.main.LocalSimpleMode provides (uiMode == SettingsManager.UI_SIMPLE || jioEnabled == false),
+          // Menu-key channel number pad (ChannelNumberPad) tunes through the same path as everything else.
+          com.nk.nktv.ui.main.LocalChannelTune provides { i: Int, g: String? -> openPlayer(i, g) },
+      ) {
+        NavDisplay(
+            backStack = backStack,
+            onBack = pop,
+            // One short slide + fade for every screen change: tab switches and detail screens move in from the
+            // right a few percent, Back and the predictive-back gesture from the left. Nothing slides out (the
+            // old screen just fades), so it stays cheap. Instant with reduce motion.
+            transitionSpec = { screenChange(reduceMotion, forward = true) },
+            popTransitionSpec = { screenChange(reduceMotion, forward = false) },
+            predictivePopTransitionSpec = { _ -> screenChange(reduceMotion, forward = false) },
+            // While the player is expanded it covers everything: skip drawing the screens under it
+            // (read in the draw phase only, so this never recomposes them).
+            modifier = Modifier.fillMaxSize(),
+            entryProvider =
+                entryProvider {
+                entry<Home> {
+                  TopLevel(TvTab.Home, onTvTab, hasFavorites) { m ->
+                    com.nk.nktv.ui.main.HomeScreen(
+                        onPlay = { index, group -> openPlayer(index, group) },
+                        onBrowse = { onTvTab(TvTab.Live) },
+                        viewModel = mainViewModel,
+                        modifier = m,
+                    )
+                  }
+                }
+                entry<Main> {
+                  val selGroup by mainViewModel.selectedGroup.collectAsStateWithLifecycle()
+                  val tvTab = if (selGroup == MainViewModel.GROUP_FAVORITES) TvTab.Favorites else TvTab.Live
+                  TopLevel(tvTab, onTvTab, hasFavorites) { m ->
+                    MainScreen(
+                        onChannelClick = { index, group -> openPlayer(index, group) },
+                        // Tab screens replace the stack above Home, so Back always returns to Home.
+                        onSettingsClick = { onTvTab(TvTab.Settings) },
+                        onSearchClick = { onTvTab(TvTab.Search) },
+                        onGuideClick = { onTvTab(TvTab.Guide) },
+                        viewModel = mainViewModel,
+                        modifier = m
+                    )
+                  }
+                }
+                entry<Guide> {
+                  TopLevel(TvTab.Guide, onTvTab, hasFavorites) { m ->
+                    com.nk.nktv.ui.guide.GuideScreen(
+                        viewModel = mainViewModel,
+                        onPlay = { index, group -> openPlayer(index, group) },
+                        onOpenSettings = { onTvTab(TvTab.Settings) },
+                        modifier = m,
+                        onReplay = { index, group, cu -> openPlayer(index, group, cu) }, // catch-up
+                    )
+                  }
+                }
+                entry<Search> {
+                  TopLevel(TvTab.Search, onTvTab, hasFavorites) { m ->
+                    com.nk.nktv.ui.search.SearchScreen(
+                        viewModel = mainViewModel,
+                        onOpenGuide = { onTvTab(TvTab.Guide) },
+                        onChannelClick = { index, group -> openPlayer(index, group) },
+                        modifier = m
+                    )
+                  }
+                }
+                entry<Settings> {
+                  TopLevel(TvTab.Settings, onTvTab, hasFavorites) { m ->
+                    SettingsScreen(
+                        modifier = m,
+                        mainViewModel = mainViewModel,
+                        onBack = pop,
+                    )
+                  }
+                }
+                
+                entry<Player> { playerArgs ->
+                    val view = androidx.compose.ui.platform.LocalView.current
+                    androidx.compose.runtime.DisposableEffect(Unit) {
+                        val window = (view.context as? android.app.Activity)?.window
+                        val ctl = window?.let { androidx.core.view.WindowInsetsControllerCompat(it, view) }
+                        ctl?.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        ctl?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                        onDispose { }
+                    }
+                    val isTop = backStack.lastOrNull() == playerArgs
+                    PlayerForChannel(
+                        channelIndex = playerArgs.channelIndex,
+                        group = playerArgs.group,
+                        catchup = playerArgs.catchup, // catch-up
+                        mainViewModel = mainViewModel,
+                        onBack = pop,
+                        onSettings = { backStack.add(Settings) },
+                        // Remote buttons: Guide / Search replace the player (Back then goes to Live).
+                        onRemoteScreen = { a ->
+                            pop()
+                            if (a == com.nk.nktv.data.RemoteAction.Search) mainViewModel.requestVoiceSearch()
+                            backStack.add(if (a == com.nk.nktv.data.RemoteAction.Search) Search else Guide)
+                        },
+                        isActive = isTop,
+                    )
+                }
+            },
+        )
+      }
+            }
+}
+
+/** Builds the player's channel lists for one channel/group and shows [TvPlayerScreen]. */
+@Composable
+private fun PlayerForChannel(
+    channelIndex: Int,
+    group: String?,
+    mainViewModel: MainViewModel,
+    onBack: () -> Unit,
+    onSettings: () -> Unit,
+    catchup: com.nk.nktv.data.CatchupRequest? = null, // catch-up
+    modifier: Modifier = Modifier,
+    onRemoteScreen: (com.nk.nktv.data.RemoteAction) -> Unit = {},
+    isActive: Boolean = true,
+) {
+    val groups by mainViewModel.groups.collectAsStateWithLifecycle()
+    // Reactive (not a one-shot snapshot) so if the player is opened while the collapsed
+    // list is still being built, it recomposes and fills in — no more Settings-and-back
+    // workaround to recover from a "0 channels" launch.
+    val allChannels by mainViewModel.displayChannels.collectAsStateWithLifecycle()
+
+    // Memoize the expensive per-group grouping + index lookups so they run once per
+    // channel-list change, not on every recomposition (this was a real source of
+    // player-open / settings-open lag: it re-filtered all ~1300 channels for every group).
+    // Favorites is offered as the first category inside the player too, so CH+/CH- and
+    // the category list follow the user's own favorites order. The order is snapshotted
+    // per channel-list change (NOT keyed on favorites): toggling a favorite mid-playback
+    // would otherwise reshuffle the zapping list under the current index and jump channels.
+    val channels = remember(group, allChannels) {
+        if (group != null) mainViewModel.getChannelsByGroup(group)
+        else allChannels
+    }
+    val catPrefs by mainViewModel.categoryPrefs.collectAsStateWithLifecycle()
+    val playerGroups = remember(groups, allChannels, catPrefs) {
+        val base = if (mainViewModel.favoriteOrder.value.isEmpty()) groups else listOf(MainViewModel.GROUP_FAVORITES) + groups
+        catPrefs.arrange(base, MainViewModel.GROUP_ALL)
+    }
+    val allChannelsByGroup = remember(playerGroups, allChannels) {
+        playerGroups.associateWith { g -> mainViewModel.getChannelsByGroup(g) }
+    }
+    val filteredIndex = remember(channels, allChannels, channelIndex, group) {
+        if (group == MainViewModel.GROUP_FAVORITES || group == MainViewModel.GROUP_ALL_GLOBAL) {
+            channelIndex.coerceIn(0, (channels.size - 1).coerceAtLeast(0))
+        } else {
+            val targetChannel = allChannels.getOrNull(channelIndex)
+            if (targetChannel != null) {
+                val idx = channels.indexOf(targetChannel)
+                if (idx >= 0) idx else channelIndex.coerceIn(0, (channels.size - 1).coerceAtLeast(0))
+            } else {
+                channelIndex.coerceIn(0, (channels.size - 1).coerceAtLeast(0))
+            }
+        }
+    }
+    val variantsFor = remember(mainViewModel) { { id: String -> mainViewModel.variantsFor(id) } }
+
+    TvPlayerScreen(
+        channels = channels,
+        initialIndex = filteredIndex,
+        allChannelsByGroup = allChannelsByGroup,
+        groups = playerGroups,
+        onBack = onBack,
+        onSettings = onSettings,
+        variantsFor = variantsFor,
+        initialGroup = group,
+        modifier = modifier,
+        catchup = catchup, // catch-up
+        onRemoteScreen = onRemoteScreen,
+        isActive = isActive,
+    )
+}
+
+
+/** The shared screen transition: fade in with a slight slide (1/24 of the width), the old screen fades out. */
+private fun screenChange(reduce: Boolean, forward: Boolean): androidx.compose.animation.ContentTransform {
+    if (reduce) return androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+    val ease = com.nk.nktv.theme.RcxMotion.Decelerate
+    val enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(com.nk.nktv.theme.RcxMotion.ScreenChange, easing = ease)) +
+        androidx.compose.animation.slideInHorizontally(androidx.compose.animation.core.tween(com.nk.nktv.theme.RcxMotion.ScreenChange, easing = ease)) { w ->
+            if (forward) w / 24 else -w / 24
+        }
+    return enter togetherWith androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120))
+}

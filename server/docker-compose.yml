@@ -1,0 +1,55 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  rcx-server:
+    build: .
+    image: rcx-server
+    container_name: rcx-server
+    restart: unless-stopped
+    # Tiny init as PID 1: forwards SIGTERM to node (graceful shutdown) and reaps zombies.
+    init: true
+    stop_grace_period: 15s
+    env_file: [.env]
+    environment:
+      # One port for the web page, the app and LAN discovery (29180 is unassigned and unused by
+      # common home-server apps). Existing setups can keep PORT=8080 in .env.
+      - PORT=${PORT:-29180}
+      - DATA_DIR=/app/data
+      # Honour X-Forwarded-* / CF-Connecting-IP from Cloudflare / Caddy (https links, real client IP
+      # for rate limits). Empty = only from loopback / private-network peers (see README).
+      - TRUST_PROXY=${TRUST_PROXY:-}
+      # Shown in the app's "Servers on your network" list.
+      - SERVER_NAME=${SERVER_NAME:-RCX-TV server}
+    ports:
+      - "${PORT:-29180}:${PORT:-29180}"
+      # Only when PORT isn't 29180: the app still finds the server through 29180.
+      # - "29180:29180"
+    volumes:
+      - rcx-data:/app/data
+    logging: *default-logging
+
+  # Optional automatic HTTPS (required for browser Widevine playback in Phase 2).
+  # Enable with:  docker compose --profile https up -d   (after editing Caddyfile with your domain)
+  caddy:
+    image: caddy:2-alpine
+    container_name: rcx-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on: [rcx-server]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging: *default-logging
+
+volumes:
+  rcx-data:   # an install from the old compose file has `jtv-data`: see README "Upgrading from the old jtv-server"
+  caddy-data:
+  caddy-config:

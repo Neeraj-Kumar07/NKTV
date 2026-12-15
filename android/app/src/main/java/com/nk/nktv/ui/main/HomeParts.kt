@@ -1,0 +1,224 @@
+package com.nk.nktv.ui.main
+
+import com.nk.nktv.data.shownNo
+import com.nk.nktv.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.tv.material3.Icon
+import androidx.tv.material3.Text
+import com.nk.nktv.data.Channel
+import com.nk.nktv.data.EpgProgram
+import com.nk.nktv.theme.Rcx
+import com.nk.nktv.theme.RcxIcons
+import com.nk.nktv.ui.components.ChannelPlate
+import com.nk.nktv.ui.components.RcxClickable
+import com.nk.nktv.ui.components.RcxProgress
+import com.nk.nktv.ui.components.numberStyle
+import com.nk.nktv.ui.components.progress
+import com.nk.nktv.ui.components.textStyle
+
+/** Sizes for one channel row, per form factor. */
+@Immutable
+data class RowMetrics(
+    val height: Dp,
+    val numberWidth: Dp,
+    val numberSize: TextUnit,
+    val plateW: Dp,
+    val plateH: Dp,
+    val nameSize: TextUnit,
+    val subSize: TextUnit,
+)
+
+val TvRow = RowMetrics(56.dp, 46.dp, 16.sp, 52.dp, 30.dp, 16.sp, 14.sp)
+
+/**
+ * One channel in the list: number · logo · name / what's on · progress. Focus = inverted fill.
+ * [now] is null when the programme guide is off; the subline then shows the category.
+ */
+@Composable
+fun ChannelRow(
+    channel: Channel,
+    nowProgram: EpgProgram?,
+    now: Long,
+    m: RowMetrics,
+    isFavorite: Boolean,
+    isMoving: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onMore: (() -> Unit)? = null,
+    /** The number shown: the Jio number, or the position (1, 2, 3…) in Favourites (#7). */
+    number: Int = channel.shownNo,
+) {
+    val c = Rcx.colors
+    RcxClickable(
+        onClick = onClick,
+        onLongClick = onLongClick,
+        // Min height, not fixed: a large system font grows the row instead of clipping it.
+        modifier = modifier.fillMaxWidth().heightIn(min = m.height),
+        shape = RoundedCornerShape(14.dp),
+        container = if (isMoving) c.acc else Color.Transparent,
+        focusedContainer = if (isMoving) c.acc else c.inv,
+        focusedScale = if (!isMoving) 1.03f else 1f,
+    ) { focused ->
+        val inverted = focused || isMoving
+        val fg = if (isMoving) c.accTx else if (focused) c.invTx else c.tx
+        val fg2 = if (isMoving) c.accTx else if (focused) c.invTx.copy(alpha = 0.75f) else c.t2
+        Row(
+            Modifier.align(Alignment.CenterStart).padding(start = 10.dp, end = if (onMore != null) 0.dp else 14.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                number.takeIf { it > 0 }?.toString() ?: "",
+                style = numberStyle(m.numberSize), color = fg, textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(min = m.numberWidth), maxLines = 1, softWrap = false,
+            )
+            Box(Modifier.width(12.dp))
+            ChannelPlate(channel.logoUrl, m.plateW, m.plateH)
+            Box(Modifier.width(14.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        channel.name, style = textStyle(m.nameSize, FontWeight.SemiBold), color = fg,
+                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isFavorite) {
+                        Icon(
+                            RcxIcons.FavoriteFilled, contentDescription = stringResource(R.string.home_favourite),
+                            tint = if (inverted) fg else c.acc, modifier = Modifier.padding(start = 6.dp).size(14.dp),
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        nowProgram?.title ?: groupLabel(channel.group), style = textStyle(m.subSize), color = fg2, maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                if (nowProgram != null) {
+                    RcxProgress(
+                        nowProgram.progress(now), Modifier.padding(top = 4.dp),
+                        color = if (inverted) fg else c.t3,
+                        track = if (inverted) fg.copy(alpha = 0.22f) else c.line,
+                    )
+                }
+            }
+            if (onMore != null) {
+                RcxClickable(onClick = onMore, modifier = Modifier.size(56.dp), focusedContainer = c.s2) {
+                    Icon(
+                        RcxIcons.More, contentDescription = stringResource(R.string.home_options_for, channel.name),
+                        tint = fg2, modifier = Modifier.align(Alignment.Center).size(24.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** A category in the TV / tablet left column: name + count. Selected = s2 fill; focused = inverted. */
+@Composable
+fun CategoryRow(
+    label: String,
+    count: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    height: Dp = 38.dp,
+    fontSize: TextUnit = Rcx.type.caption.fontSize,
+) {
+    val c = Rcx.colors
+    RcxClickable(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth().height(height),
+        shape = RoundedCornerShape(percent = 50),
+        container = if (selected) c.s2 else Color.Transparent,
+        focusedScale = 1.04f,
+    ) { focused ->
+        Row(
+            Modifier.padding(horizontal = 16.dp).align(Alignment.CenterStart),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // The chosen category keeps a small amber dot, so it stays readable while focus is elsewhere.
+            if (selected && !focused) {
+                Box(Modifier.size(6.dp).background(c.acc, androidx.compose.foundation.shape.CircleShape))
+                Box(Modifier.width(8.dp))
+            }
+            Text(
+                label, style = textStyle(fontSize, if (selected || focused) FontWeight.SemiBold else FontWeight.Normal),
+                color = if (focused) c.invTx else if (selected) c.tx else c.t2, maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+            )
+            Text(
+                count.toString(), style = textStyle(fontSize * 0.85f),
+                color = if (focused) c.invTx.copy(alpha = 0.7f) else c.t3, maxLines = 1,
+            )
+        }
+    }
+}
+
+/** Phone category chip. */
+@Composable
+fun CategoryChip(label: String, count: Int, selected: Boolean, onClick: () -> Unit) {
+    val c = Rcx.colors
+    RcxClickable(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = 36.dp),
+        shape = RoundedCornerShape(18.dp),
+        container = if (selected) c.acc else c.s1,
+        focusedContainer = c.inv,
+        focusedScale = 1.04f,
+    ) { focused ->
+        val fg = if (focused) c.invTx else if (selected) c.accTx else c.t2
+        Row(Modifier.align(Alignment.Center).padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = textStyle(Rcx.type.caption.fontSize, if (selected) FontWeight.SemiBold else FontWeight.Normal), color = fg, maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 200.dp))
+            Text("  $count", style = textStyle(Rcx.type.caption.fontSize), color = fg.copy(alpha = 0.7f), maxLines = 1)
+        }
+    }
+}
+
+/** Labelled top action on TV / tablet headers (Search, Settings). */
+@Composable
+fun HeaderAction(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val c = Rcx.colors
+    RcxClickable(onClick = onClick, modifier = modifier.heightIn(min = 38.dp)) { focused ->
+        Row(Modifier.align(Alignment.Center).padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, contentDescription = null, tint = if (focused) c.invTx else c.t2, modifier = Modifier.size(20.dp))
+            Box(Modifier.width(8.dp))
+            Text(label, style = textStyle(Rcx.type.caption.fontSize, FontWeight.SemiBold), color = if (focused) c.invTx else c.tx, maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** Simple mode (Settings → Mode), or JioTV turned off. */
+val LocalSimpleMode = androidx.compose.runtime.compositionLocalOf { false }

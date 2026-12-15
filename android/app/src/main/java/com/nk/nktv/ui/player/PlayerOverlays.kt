@@ -1,0 +1,428 @@
+package com.nk.nktv.ui.player
+
+import com.nk.nktv.R
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.Color
+import com.nk.nktv.ui.components.NumberBlock
+import com.nk.nktv.ui.components.formatTime
+import com.nk.nktv.ui.components.minutesLeft
+import com.nk.nktv.ui.components.RcxProgress
+import com.nk.nktv.ui.components.progress
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.tv.material3.Icon
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.nk.nktv.data.Channel
+import com.nk.nktv.theme.Rcx
+import com.nk.nktv.theme.RcxIcons
+import com.nk.nktv.ui.components.JText
+import com.nk.nktv.ui.components.RcxButton
+import com.nk.nktv.ui.components.RcxClickable
+import com.nk.nktv.ui.components.RcxClock
+import com.nk.nktv.ui.components.KeyHint
+import com.nk.nktv.ui.components.LocalNow
+import com.nk.nktv.ui.components.rememberMinuteClock
+import com.nk.nktv.ui.main.MainViewModel
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+
+private val fadeInFast = fadeIn(tween(150))
+private val fadeOutFast = fadeOut(tween(120))
+
+private val BannerHint = listOf(
+    R.string.player_key_up_down to R.string.player_hint_change_channel, R.string.player_key_left to R.string.player_hint_channel_list,
+    R.string.player_key_right to R.string.player_hint_options, R.string.player_key_ok to R.string.player_hint_controls,
+    R.string.player_key_hold_ok to R.string.player_hint_menu,
+)
+private val BrowseHint = listOf(
+    R.string.player_key_left_right to R.string.player_hint_browse, R.string.player_key_ok to R.string.player_hint_watch,
+    R.string.player_key_up_down to R.string.player_hint_category, R.string.player_key_digits to R.string.player_hint_channel_number,
+    R.string.player_key_back to R.string.player_hint_hide,
+)
+
+/** A key-hint list from (key, action) string resources, in the app language. */
+@Composable
+private fun hints(items: List<Pair<Int, Int>>): List<Pair<String, String>> =
+    items.map { (k, a) -> stringResource(k) to stringResource(a) }
+
+private const val BannerAfterFrameMs = 2_500L
+private const val BannerWaitCapMs = 8_000L
+
+/**
+ * Hides the banner / touch controls (and the TV controls layer) after [ms] unless something restarts
+ * the timer. The controls stay up while [paused], and while a finger is still dragging the seek bar.
+ */
+@Composable
+internal fun BannerAutoHide(ui: PlayerUi, ms: Long, paused: Boolean = false, ts: Timeshift? = null) {
+    val ov = ui.overlay
+    val token = ui.bannerToken
+    val awaitingFrame = ui.tuneHold
+    LaunchedEffect(ov, token, paused, awaitingFrame) {
+        if (ov == PlayerOverlay.Banner || (ov == PlayerOverlay.Controls && !paused)) {
+            // The banner's short timer counts from the first frame; until then it only has a safety cap.
+            delay(if (ov != PlayerOverlay.Banner) ms else if (awaitingFrame) BannerWaitCapMs else BannerAfterFrameMs)
+            while (ts?.scrubMs != null) delay(500)
+            if (ui.overlay == ov) {
+                ui.overlay = PlayerOverlay.None
+                ui.pointerChrome = false
+            }
+        }
+    }
+}
+
+/** Data the overlays need from the player. Passed as one object so the call sites stay readable. */
+internal class OverlayData(
+    val playing: Channel?,
+    val currentGroup: String?,
+    val browseGroups: List<String>,
+    val resolveGroup: (String?) -> List<Channel>,
+    val findByNumber: (Int) -> Channel?,
+    val epg: EpgSource,
+    val model: OptionsModel,
+    val actions: PlayerActions,
+    val timeshift: Timeshift,
+    /** A buffering spinner is up (drawn round Play/Pause in the controls). */
+    val buffering: Boolean = false,
+    /** TV channel browser: true = two-pane panel (default), false = the old tile strip. */
+    val browserPanel: Boolean = true,
+    /** The programme guide is on: the Controls get a Guide tab (and More lists it). */
+    val guideEnabled: Boolean = false,
+)
+
+@Composable
+private fun neighbours(groups: List<String>, g: String?): Pair<String?, String?> {
+    if (groups.size < 2) return null to null
+    val i = groups.indexOf(g ?: MainViewModel.GROUP_ALL).coerceAtLeast(0)
+    val n = groups.size
+    return groupLabel(groups[(i - 1 + n) % n]) to groupLabel(groups[(i + 1) % n])
+}
+
+// ───────────────────────── TV ─────────────────────────
+
+@Composable
+internal fun TvOverlays(ui: PlayerUi, d: OverlayData) {
+    val c = Rcx.colors
+    val now = rememberMinuteClock()
+    val act by rememberUpdatedState(d.actions)
+    val reduce = com.nk.nktv.theme.LocalReduceMotion.current
+    CompositionLocalProvider(LocalNow provides now) {
+        Box(Modifier.fillMaxSize()) {
+            // An open Controls panel stays up until Back (it is being read or worked in).
+            BannerAutoHide(ui, 4_000, paused = d.model.paused || ui.panelPage != null, ts = d.timeshift)
+            val ov = ui.overlay
+            // The banner waits for the tune loader (which shows the same channel and programme).
+            val bannerOn = ov == PlayerOverlay.Banner && !ui.tuneHold
+            // Gradient scrims: text on the picture never sits on raw video.
+            AnimatedVisibility(
+                visible = bannerOn || ov == PlayerOverlay.Controls || ov == PlayerOverlay.Browse,
+                enter = fadeIn(tween(220)), exit = fadeOut(tween(180)), modifier = Modifier.align(Alignment.BottomStart),
+            ) { PlayerBottomScrim() }
+            AnimatedVisibility(
+                visible = ov == PlayerOverlay.Controls || bannerOn || (ov == PlayerOverlay.Banner && ui.pointerChrome),
+                enter = fadeIn(tween(220)), exit = fadeOut(tween(180)), modifier = Modifier.align(Alignment.TopStart),
+            ) { PlayerTopScrim() }
+            val browsing = ov == PlayerOverlay.Browse
+            val panel = browsing && d.browserPanel
+            val strip = browsing && !d.browserPanel
+            val strapVisible = bannerOn || browsing
+            val bGroup = ui.browseGroup
+            val browseList = remember(bGroup, strip) { if (strip) d.resolveGroup(bGroup) else emptyList() }
+            val onRailFocus = remember(ui) { { i: Int -> ui.browseIndex = i } }
+            val onRailClick = remember(bGroup) { { i: Int -> act.tune(bGroup, i) } }
+
+            // Top-left: category header while browsing, or the mouse top bar.
+            if (strip) {
+                val (prev, next) = neighbours(d.browseGroups, bGroup)
+                BrowseHeader(
+                    groupLabel(bGroup), browseList.size, prev, next,
+                    Modifier.align(Alignment.TopStart).padding(start = 48.dp, top = 27.dp),
+                )
+            } else if (ui.pointerChrome && ov == PlayerOverlay.Banner) {
+                PointerTopBar(d.playing, onBack = { act.leave() }, onOptions = { ui.openOptions() },
+                    Modifier.align(Alignment.TopStart).padding(start = 48.dp, top = 27.dp))
+            }
+
+            // Top-right: number entry replaces the clock.
+            val digits = ui.number
+            val miss = ui.numberMiss
+            // Keep the last content while the toast fades out.
+            val toastOn = digits.isNotEmpty() || miss != null
+            var lastDigits by remember { mutableStateOf("") }
+            var lastMiss by remember { mutableStateOf<String?>(null) }
+            if (toastOn) { lastDigits = digits; lastMiss = miss }
+            AnimatedVisibility(
+                visible = toastOn, enter = PlayerMotion.pop(reduce), exit = PlayerMotion.popOut(reduce),
+                modifier = Modifier.align(Alignment.TopEnd).padding(end = 48.dp, top = 27.dp),
+            ) {
+                val match = remember(lastDigits) { lastDigits.toIntOrNull()?.let(d.findByNumber) }
+                NumberEntry(lastDigits, match, lastMiss)
+            }
+            if (!toastOn && strapVisible) {
+                if (browsing) {
+                    Plaque(Modifier.align(Alignment.TopEnd).padding(end = 48.dp, top = 27.dp)) {
+                        RcxClock(now)
+                    }
+                } else {
+                    // Banner: the clock sits on the top scrim, no plate.
+                    RcxClock(now, Modifier.align(Alignment.TopEnd).padding(end = 48.dp, top = 27.dp), size = 20.sp)
+                }
+            }
+
+            AnimatedVisibility(
+                visible = panel, enter = fadeInFast, exit = fadeOutFast,
+                modifier = Modifier.align(Alignment.CenterStart),
+            ) { BrowsePanel(ui, d) }
+
+            AnimatedVisibility(
+                visible = bannerOn || strip, enter = PlayerMotion.rise(reduce), exit = PlayerMotion.sink(reduce),
+                modifier = Modifier.align(Alignment.BottomStart),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(start = 48.dp, end = 48.dp, top = 27.dp)) {
+                    if (strip && browseList.isNotEmpty()) {
+                        ChannelRail(
+                            channels = browseList,
+                            playingId = d.playing?.id,
+                            focusIndex = ui.browseIndex.coerceIn(0, browseList.size - 1),
+                            focusToken = ui.browseFocusToken,
+                            takeFocus = true,
+                            sizes = TvTiles,
+                            onFocused = onRailFocus,
+                            onClick = onRailClick,
+                            positional = ui.browseGroup == MainViewModel.GROUP_FAVORITES,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    if (browsing) {
+                        val strapCh = browseList.getOrNull(ui.browseIndex) ?: d.playing
+                        if (strapCh != null) {
+                            val isPlaying = strapCh.id == d.playing?.id
+                            val nums = when {
+                                ui.browseGroup == MainViewModel.GROUP_FAVORITES -> positions(browseList)
+                                else -> emptyMap()
+                            }
+                            CompositionLocalProvider(LocalFavNumbers provides nums) {
+                                EpgStrap(strapCh, d.epg, TvStrap, playing = isPlaying, timeshift = if (isPlaying) d.timeshift else null,
+                                    videoHeight = if (isPlaying) ui.videoHeight else 0, videoFps = ui.videoFps, videoBitrate = ui.videoBitrate)
+                            }
+                        }
+                        BottomHint(hints(BrowseHint))
+                    } else {
+                        // The tune banner: the Controls' title and secondary line, no bar, no panel.
+                        val pl = d.playing
+                        if (pl != null) {
+                            val nn = rememberNowNext(d.epg, pl.id, always = true)
+                            TitleBlock(pl, nn, d.timeshift, ui, Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
+                        }
+                        PlainHint(hints(BannerHint))
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = ov == PlayerOverlay.Controls, enter = PlayerMotion.rise(reduce), exit = PlayerMotion.sink(reduce)) {
+                TvControls(ui, d)
+            }
+
+            // Zap feedback: a compact channel card, top-left, as soon as Up / Down is pressed. Presses in
+            // a burst only move the card; the stream loads once they stop (see doZap in TvPlayerScreen).
+            val zapToken = ui.zapToken
+            LaunchedEffect(zapToken) {
+                if (zapToken == 0) return@LaunchedEffect
+                delay(500)
+                var waited = 0
+                while (ui.tuneHold && waited < 10_000) { delay(200); waited += 200 } // the tune loader shows the channel
+                if (waited == 0) delay(2_000)
+                ui.zapCard = false
+            }
+            AnimatedVisibility(
+                visible = ui.zapCard && ov == PlayerOverlay.None && !ui.tuneHold,
+                enter = fadeIn(tween(60)), exit = fadeOutFast,
+                // Below the stats-for-nerds block (top-left too) when that is on.
+                modifier = Modifier.align(Alignment.TopStart).padding(start = 48.dp, top = if (d.model.statsOn) 230.dp else 27.dp),
+            ) { ZapCard(d.playing, d.epg) }
+
+            OptionsAndMenu(ui, d, panelWidth = 520.dp)
+        }
+    }
+}
+
+/** The banner's key hint: plain small text, no plate. */
+@Composable
+private fun PlainHint(items: List<Pair<String, String>>) {
+    val c = Rcx.colors
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(top = 8.dp), contentAlignment = Alignment.Center) {
+        KeyHint(items, keyColor = c.t2, color = c.t3)
+    }
+}
+
+/**
+ * The key hint under the channel card: small and centred in a 48dp bottom gap, so the card sits the
+ * same 48dp from the bottom as from the left and right edges.
+ */
+@Composable
+private fun BottomHint(items: List<Pair<String, String>>) {
+    val c = Rcx.colors
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.playerPanel(RoundedCornerShape(10.dp)).padding(horizontal = 14.dp, vertical = 5.dp)) {
+            KeyHint(items, keyColor = c.t2, color = c.t3)
+        }
+    }
+}
+
+@Composable
+private fun PointerTopBar(playing: Channel?, onBack: () -> Unit, onOptions: () -> Unit, modifier: Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        OverVideoButton(stringResource(R.string.common_back), onBack, icon = RcxIcons.Back)
+        if (playing != null) {
+            Plaque {
+                JText(
+                    shownNumber(playing).let { if (it > 0) "$it  ${playing.name}" else playing.name },
+                    18.sp, weight = FontWeight.SemiBold,
+                )
+            }
+        }
+        OverVideoButton(stringResource(R.string.player_options), onOptions)
+    }
+}
+
+/** An outlined button on a solid dark plate, so it reads over any picture. */
+@Composable
+internal fun OverVideoButton(
+    text: String,
+    onClick: () -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    minHeight: Dp = 44.dp,
+    modifier: Modifier = Modifier,
+) {
+    RcxButton(
+        text, onClick,
+        modifier = modifier.clip(RoundedCornerShape(6.dp)).background(StrapBg),
+        icon = icon, minHeight = minHeight, fontSize = 16.sp,
+    )
+}
+
+/** Options panel (right, from the Right key / remote button) and quick menu (centre). */
+@Composable
+internal fun OptionsAndMenu(ui: PlayerUi, d: OverlayData, panelWidth: Dp) {
+    val c = Rcx.colors
+    val reduce = com.nk.nktv.theme.LocalReduceMotion.current
+    val ov = ui.overlay
+    Box(Modifier.fillMaxSize()) {
+        AnimatedVisibility(
+            visible = ov == PlayerOverlay.Options, enter = PlayerMotion.sheetIn(reduce), exit = PlayerMotion.sheetOut(reduce),
+            modifier = Modifier.align(Alignment.CenterEnd),
+        ) {
+            val panelMod = Modifier.padding(end = 32.dp, top = 24.dp, bottom = 24.dp).width(panelWidth).fillMaxHeight()
+                .playerPanel(RoundedCornerShape(28.dp))
+                .padding(horizontal = 28.dp, vertical = 28.dp)
+            OptionsPanel(
+                page = ui.optionsPage,
+                entry = ui.optionsEntry,
+                model = d.model,
+                channel = d.playing,
+                epg = d.epg,
+                actions = d.actions,
+                onPage = { ui.optionsPage = it },
+                onClose = { ui.overlay = PlayerOverlay.None },
+                modifier = panelMod,
+            )
+        }
+        AnimatedVisibility(
+            visible = ov == PlayerOverlay.Menu, enter = PlayerMotion.pop(reduce), exit = PlayerMotion.popOut(reduce),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            QuickMenu(
+                model = d.model, channel = d.playing, actions = d.actions,
+                onOpenPage = { ui.openOptions(it) }, onClose = { ui.overlay = PlayerOverlay.None },
+            )
+        }
+    }
+}
+
+/** Category pills; the selected one is inverted. */
+@Composable
+internal fun CategoryChips(
+    groups: List<String>,
+    selected: String?,
+    onPick: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    overVideo: Boolean = true,
+) {
+    val c = Rcx.colors
+    val sel = selected ?: MainViewModel.GROUP_ALL
+    val start = remember(groups) { groups.indexOf(sel).coerceAtLeast(0) }
+    val state = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = (start - 1).coerceAtLeast(0))
+    LazyRow(
+        state = state, modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp),
+    ) {
+        items(groups, key = { it }, contentType = { "chip" }) { g ->
+            val isSel = g == sel
+            RcxClickable(
+                onClick = { onPick(g) },
+                modifier = Modifier.heightIn(min = 56.dp),
+                shape = RoundedCornerShape(28.dp),
+                container = if (isSel) c.inv else if (overVideo) StrapBg else c.s1,
+            ) { focused ->
+                JText(
+                    groupLabel(g), 16.sp,
+                    color = if (isSel || focused) c.invTx else c.tx,
+                    weight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 18.dp),
+                )
+            }
+        }
+    }
+}
