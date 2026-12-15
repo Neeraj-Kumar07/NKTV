@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="screenshot/rcx-logo.webp" width="120" alt="RCX - Live TV+" />
+<img src="screenshot/rcx-logo.webp" width="120" alt="NKTV" />
 
-# RCX - Live TV+
+# NKTV
 
 **Live TV for the big screen, made for a plain TV remote.**
 
-[![Beta](https://img.shields.io/github/v/release/rohan3004/RCX-TV?include_prereleases&label=release&color=F0A12E)](https://github.com/Neeraj-Kumar07/NKTV/releases)
+[![Beta](https://img.shields.io/github/v/release/Neeraj-Kumar07/NKTV?include_prereleases&label=release&color=F0A12E)](https://github.com/Neeraj-Kumar07/NKTV/releases)
 ![Android](https://img.shields.io/badge/Android%20TV-7.0%2B-3DDC84?logo=android&logoColor=white)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -16,7 +16,7 @@
 
 ---
 
-RCX - Live TV+ is the app's name on screen. The repository, code and Android package are called **RCX-TV** (`com.rcx.tv`).
+NKTV is the app's name on screen. The repository, code and Android package are called **RCX-TV** (`com.rcx.tv`).
 
 ## Supported devices
 
@@ -65,9 +65,9 @@ Not verified on physical Fire TV hardware yet.
 
 ## 📥 Install (sideload)
 
-The app is not on a store. Download `RCX-TV-v<version>.apk` from [Releases](https://github.com/Neeraj-Kumar07/NKTV/releases). Each release also lists the file's SHA-256 (`.sha256`).
+The app is not on a store. Download `NKTV-v<version>.apk` from [Releases](https://github.com/Neeraj-Kumar07/NKTV/releases). Each release also lists the file's SHA-256 (`.sha256`).
 
-**This is a fresh install.** The package changed from the older JTV builds (`com.fenyx.jtv`) to `com.rcx.tv`, so those builds do not update to this one. Install RCX - Live TV+ next to the old app, or remove the old one first. Sign in again and set up favourites again.
+**This is a fresh install.** The package changed from the older RCX-TV builds (`com.rcx.tv`) to `com.nk.nktv`, so those builds do not update to this one. Install NKTV next to the old app, or remove the old one first. Sign in again and set up favourites again.
 
 ### Fire TV
 
@@ -77,7 +77,7 @@ The app is not on a store. Download `RCX-TV-v<version>.apk` from [Releases](http
    - **ADB** (from a computer on the same network; the TV's IP is under Settings → My Fire TV → About → Network):
      ```bash
      adb connect <TV_IP>:5555
-     adb install -r RCX-TV-v<version>.apk
+     adb install -r NKTV-v<version>.apk
      ```
      Accept the "Allow USB debugging" prompt on the TV the first time.
    - **Downloader app** (from the Amazon Appstore): open it, enter the APK's download URL, then Install.
@@ -110,7 +110,7 @@ Later updates come through the in-app updater. Releases are signed with one key,
 1. **Add:** hold OK on any channel and choose **Add to Favorites**.
 2. **Reorder:** in Favourites, hold OK on a channel and choose **Move** (◀ ▶ one place, ▲ ▼ a row; OK saves, Back cancels), or **Move to top / bottom**.
 3. **Group by category:** lines favourites up by category.
-4. **Back up and restore** (Settings → Favourites): saves to `Downloads/RCX-TV-backup.json`. Restore adds to your current favourites and never deletes any. Backups include your playlists but not their passwords.
+4. **Back up and restore** (Settings → Favourites): saves to `Downloads/NKTV-backup.json`. Restore adds to your current favourites and never deletes any. Backups include your playlists but not their passwords.
 
 CH+/CH− follow your favourites order when you watch from Favourites.
 
@@ -122,7 +122,7 @@ A server at home lets you **sign in to Jio once and share it with every TV**. Ea
 
 The app lists the servers on your home network (**Sign-in → Self-hosted server**). Both kinds of server use one port, **29180**, and answer discovery on `/rcx-server` (the older `/jtv-server` still works).
 
-| | **RCX-TV server** (full) | **RCX-TV lite** |
+|| **NKTV server** (full) | **NKTV lite** |
 |---|---|---|
 | What it is | Docker image (Node + React) | One small file, **under 1 MB** |
 | Runs on | NAS, home server, Raspberry Pi, any Docker host | OpenWrt routers, Raspberry Pi, Linux or Windows PC, Docker |
@@ -181,7 +181,7 @@ Developer notes are in [`android/developer_guide.md`](android/developer_guide.md
 
 ## 🙏 Credits
 
-RCX - Live TV+ is a fork of the JTV app by Ayush (F-e-n-y-x), used under the Apache License 2.0 (see [NOTICE](NOTICE)).
+NKTV is a fork of the JTV app by Ayush (F-e-n-y-x), used under the Apache License 2.0 (see [NOTICE](NOTICE)).
 
 Built with reference to:
 - [dineshintry/plugin.kodi.jiotv](https://github.com/dineshintry/plugin.kodi.jiotv)
@@ -192,7 +192,7 @@ Fonts: [Inter](https://github.com/rsms/inter) and [Anek Devanagari](https://gith
 
 ## ⚖️ Disclaimer
 
-RCX - Live TV+ is an independent, unofficial client made for **educational purposes**. It is **not** affiliated with, authorised, maintained, or endorsed by JioTV, Jio Platforms or Reliance. You need a valid Jio account to sign in, and you're responsible for how you use it.
+NKTV is an independent, unofficial client made for **educational purposes**. It is **not** affiliated with, authorised, maintained, or endorsed by JioTV, Jio Platforms or Reliance. You need a valid Jio account to sign in, and you're responsible for how you use it.
 
 ## 📄 License
 
@@ -200,4 +200,4 @@ RCX - Live TV+ is an independent, unofficial client made for **educational purpo
 
 ---
 
-<p align="center">Made with 💖 by Rohan Chakravarty</p>
+<p align="center"> maintained by Neeraj Kumar</p>
