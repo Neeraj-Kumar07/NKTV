@@ -69,7 +69,7 @@ class RcxApplication : Application(), ImageLoaderFactory {
             runCatching { com.nk.nktv.data.TokenRefreshScheduler.schedule(this@RcxApplication) }
             // Pre-open connections to Jio's video servers so the first channel starts sooner (own thread).
             com.nk.nktv.data.Net.warmUp()
-            collectAndUploadReports(settings)
+//            collectAndUploadReports(settings)
         }
     }
 
