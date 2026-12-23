@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="screenshot/rcx-logo.webp" width="120" alt="NKTV" />
-
 # NKTV
 
 **Live TV for the big screen, made for a plain TV remote.**
@@ -15,8 +13,6 @@
 </div>
 
 ---
-
-NKTV is the app's name on screen. The repository, code and Android package are called **RCX-TV** (`com.rcx.tv`).
 
 ## Supported devices
 
@@ -67,20 +63,20 @@ Not verified on physical Fire TV hardware yet.
 
 The app is not on a store. Download `NKTV-v<version>.apk` from [Releases](https://github.com/Neeraj-Kumar07/NKTV/releases). Each release also lists the file's SHA-256 (`.sha256`).
 
-**This is a fresh install.** The package changed from the older RCX-TV builds (`com.rcx.tv`) to `com.nk.nktv`, so those builds do not update to this one. Install NKTV next to the old app, or remove the old one first. Sign in again and set up favourites again.
+**This is a fresh install.** The package name is now `com.nk.nktv`, so older builds do not update to this one. Install NKTV next to the old app, or remove the old one first. Sign in again and set up favourites again.
 
 ### Fire TV
 
 1. **Settings → My Fire TV → Developer options.** (If it is missing, open About and click the device name 7 times.)
 2. Turn on **ADB debugging** and **Apps from Unknown Sources**. On newer Fire OS, "Install unknown apps" is set per app (for example for Downloader).
 3. Install with one of these:
-   - **ADB** (from a computer on the same network; the TV's IP is under Settings → My Fire TV → About → Network):
-     ```bash
-     adb connect <TV_IP>:5555
-     adb install -r NKTV-v<version>.apk
-     ```
-     Accept the "Allow USB debugging" prompt on the TV the first time.
-   - **Downloader app** (from the Amazon Appstore): open it, enter the APK's download URL, then Install.
+    - **ADB** (from a computer on the same network; the TV's IP is under Settings → My Fire TV → About → Network):
+      ```bash
+      adb connect <TV_IP>:5555
+      adb install -r NKTV-v<version>.apk
+      ```
+      Accept the "Allow USB debugging" prompt on the TV the first time.
+    - **Downloader app** (from the Amazon Appstore): open it, enter the APK's download URL, then Install.
 4. The app appears under **Your Apps & Channels**.
 
 ### Android TV / Google TV
@@ -89,7 +85,7 @@ Turn on Developer options (Settings → Device Preferences → About → click B
 
 ### First start
 
-Sign in with your Jio number and OTP, or connect to your own [RCX-TV server](#️-your-own-server-optional) with an access code.
+Sign in with your Jio number and OTP, or connect to your own [NKTV server](#-your-own-server-optional) with an access code.
 
 Later updates come through the in-app updater. Releases are signed with one key, so updating keeps your login and favourites.
 
@@ -122,7 +118,7 @@ A server at home lets you **sign in to Jio once and share it with every TV**. Ea
 
 The app lists the servers on your home network (**Sign-in → Self-hosted server**). Both kinds of server use one port, **29180**, and answer discovery on `/rcx-server` (the older `/jtv-server` still works).
 
-|| **NKTV server** (full) | **NKTV lite** |
+| | **NKTV server** (full) | **NKTV lite** |
 |---|---|---|
 | What it is | Docker image (Node + React) | One small file, **under 1 MB** |
 | Runs on | NAS, home server, Raspberry Pi, any Docker host | OpenWrt routers, Raspberry Pi, Linux or Windows PC, Docker |
